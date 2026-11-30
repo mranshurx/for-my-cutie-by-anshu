@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Assembly</title>
+<link rel="preload" as="image" href="image2.jpg">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #07080a;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  #stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  canvas { display: block; }
+  .ui {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    display: flex; gap: 10px; z-index: 10;
+  }
+  button, .btn {
+    font: inherit; font-size: 14px; padding: 10px 16px; border-radius: 10px;
+    border: 1px solid #2b2f36; background: #12151a; color: #e8ecf2; cursor: pointer;
+  }
+  button:hover, .btn:hover { background: #1a1f26; }
+  input[type=file] { display: none; }
+  .hint {
+    position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
+    font-size: 13px; color: #78828f; margin: 0; text-align: center;
+  }
+  .hint.error { color: #ff8080; }
+  body.dragging { outline: 2px dashed #3a4250; outline-offset: -12px; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c"></canvas></div>
+<p class="hint" id="hint">Drop a photo anywhere &middot; press R to replay</p>
+<div class="ui">
+  <label class="btn">Choose photo<input type="file" id="file" accept="image/*"></label>
+  <button id="replay">Replay</button>
+</div>
+
+<script>
+/* ---------- tweak these ---------- */
+const SOURCE_IMAGE = 'image2.jpg';   // file must sit next to index.html
+const GRID_COLS    = 130;            // pixels across (higher = finer, slower)
+const TRAVEL_MS    = 1600;           // time each pixel takes to fly home
+const STAGGER_MS   = 750;            // spread of start times (creates the wave)
+const REVEAL_FADE  = 0.02;           // opacity step for the final sharp photo
+/* -------------------------------- */
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hint = document.getElementById('hint');
+const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+let img = null, particles = [], view = { w: 0, h: 0 };
+let raf = null, started = 0, finished = false, revealAlpha = 0;
+
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+const clamp01 = t => t < 0 ? 0 : t > 1 ? 1 : t;
+
+function layout() {
+  const pad = 40;
+  const scale = Math.min(
+    (innerWidth - pad * 2) / img.width,
+    (innerHeight - pad * 2) / img.height
+  );
+  view.w = Math.max(40, Math.round(img.width * scale));
+  view.h = Math.max(40, Math.round(img.height * scale));
+
+  canvas.width  = Math.round(view.w * dpr);
+  canvas.height = Math.round(view.h * dpr);
+  canvas.style.width  = view.w + 'px';
+  canvas.style.height = view.h + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);   // draw in CSS pixels
+}
+
+function buildParticles() {
+  particles = [];
+  const cols = Math.max(12, Math.min(GRID_COLS, Math.round(view.w / 6)));
+  const cell = view.w / cols;
+  const rows = Math.max(1, Math.round(view.h / cell));
+
+  // sample the photo down to grid size
+  const s = document.createElement('canvas');
+  s.width = cols; s.height = rows;
+  const sctx = s.getContext('2d', { willReadFrequently: true });
+  sctx.drawImage(img, 0, 0, cols, rows);
+  const data = sctx.getImageData(0, 0, cols, rows).data;
+
+  const cx = view.w / 2, cy = view.h / 2;
+  const maxDist = Math.hypot(cx, cy);
+
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const i = (y * cols + x) * 4;
+      if (data[i + 3] < 8) continue;                 // skip transparent
+      const tx = x * cell + cell / 2;
+      const ty = y * cell + cell / 2;
+
+      // scatter far outside the frame
+      const a = Math.random() * Math.PI * 2;
+      const r = maxDist * (0.85 + Math.random() * 0.7);
+      const dist = Math.hypot(tx - cx, ty - cy) / maxDist;
+
+      particles.push({
+        tx, ty,
+        sx: cx + Math.cos(a) * r,
+        sy: cy + Math.sin(a) * r,
+        color: `rgb(${data[i]},${data[i + 1]},${data[i + 2]})`,
+        delay: dist * STAGGER_MS + Math.random() * 130,
+        dur: TRAVEL_MS * (0.6 + Math.random() * 0.7),
+        size: Math.max(1, cell * (0.45 + Math.random() * 0.95))
+      });
+    }
+  }
+}
+
+function frame(now) {
+  if (!started) started = now;
+  const t = now - started;
+
+  ctx.fillStyle = '#07080a';
+  ctx.fillRect(0, 0, view.w, view.h);
+
+  let allDone = true;
+
+  for (const p of particles) {
+    const local = (t - p.delay) / p.dur;
+    if (local < 1) allDone = false;
+
+    const e = easeOutCubic(clamp01(local));
+    const x = p.sx + (p.tx - p.sx) * e;
+    const y = p.sy + (p.ty - p.sy) * e;
+    const size = p.size * e;
+    if (size < 0.2) continue;
+
+    ctx.fillStyle = p.color;
+    ctx.fillRect(x - size / 2, y - size / 2, size, size);
+  }
+
+  if (allDone && !finished) { finished = true; revealAlpha = 0; }
+
+  if (finished) {
+    revealAlpha = Math.min(1, revealAlpha + REVEAL_FADE);
+    ctx.globalAlpha = revealAlpha;
+    ctx.drawImage(img, 0, 0, view.w, view.h);   // crisp photo on top
+    ctx.globalAlpha = 1;
+    if (revealAlpha >= 1) { raf = null; return; }
+  }
+
+  raf = requestAnimationFrame(frame);
+}
+
+function play() {
+  if (!img) return;
+  cancelAnimationFrame(raf);
+  finished = false;
+  revealAlpha = 0;
+  started = 0;
+  layout();
+  buildParticles();
+  raf = requestAnimationFrame(frame);
+}
+
+function load(src) {
+  const i = new Image();
+  i.onload = () => {
+    img = i;
+    hint.textContent = 'Press R to replay';
+    hint.classList.remove('error');
+    play();
+  };
+  i.onerror = () => {
+    hint.textContent = 'Could not load ' + src + ' — check the filename and that it sits next to index.html';
+    hint.classList.add('error');
+  };
+  i.src = src;
+}
+
+/* ---------- input ---------- */
+document.getElementById('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (f) load(URL.createObjectURL(f));
+});
+
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', () => document.body.classList.remove('dragging'));
+addEventListener('drop', e => {
+  e.preventDefault();
+  document.body.classList.remove('dragging');
+  const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/'));
+  if (f) load(URL.createObjectURL(f));
+});
+
+document.getElementById('replay').addEventListener('click', play);
+addEventListener('keydown', e => { if (e.key.toLowerCase() === 'r') play(); });
+
+let rt;
+addEventListener('resize', () => {
+  clearTimeout(rt);
+  rt = setTimeout(() => { if (img) play(); }, 200);
+});
+
+/* ---------- go ---------- */
+load(SOURCE_IMAGE);
+</script>
+</body>
+</html>
